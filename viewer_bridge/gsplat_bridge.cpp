@@ -105,8 +105,8 @@ int gsplat_rasterize_forward(
             image_width,
             image_height,
             0.3, // eps2d
-            0.01, // near_plane
-            1e10, // far_plane
+            camera->near_plane,
+            camera->far_plane,
             0.0, // radius_clip
             false, // calc_compensations
             false, // calc_flows2d
