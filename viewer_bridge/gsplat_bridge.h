@@ -12,7 +12,8 @@ enum class SplatMode {
     T_SCALE_HEATMAP = 2,
     OPACITY_HEATMAP = 3,
     SCALE_HEATMAP = 4,
-    FLOW_MAP = 5
+    FLOW_MAP = 5,
+    DEPTH_HEATMAP = 6
 };
 
 // Gaussian Splatting scene data

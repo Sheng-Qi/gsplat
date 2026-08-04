@@ -27,7 +27,6 @@ int gsplat_rasterize_forward(
         if (N <= 0) return 0;
         
         auto tensor_opts = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA).requires_grad(false);
-        auto int_opts = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA).requires_grad(false);
 
         // Map pointers to LibTorch tensors without copying
         auto means = torch::from_blob((void*)scene->means, {N, 3}, tensor_opts);
@@ -67,12 +66,6 @@ int gsplat_rasterize_forward(
             }
         }
         
-        // Background color
-        torch::Tensor bg_color = torch::zeros({3}, tensor_opts);
-        if (options->white_bg) {
-            bg_color.fill_(1.0f);
-        }
-
         // Camera matrices
         auto viewmat = torch::from_blob((void*)camera->view_matrix, {4, 4}, tensor_opts).transpose(0, 1).contiguous();
         auto projmat = torch::from_blob((void*)camera->proj_matrix, {4, 4}, tensor_opts).transpose(0, 1).contiguous();
@@ -151,9 +144,13 @@ int gsplat_rasterize_forward(
             return torch::stack({r, g, b}, -1);
         };
 
+        const bool depth_heatmap = options->splat_mode == SplatMode::DEPTH_HEATMAP;
+
         // Compute Colors via SplatMode
         torch::Tensor colors;
-        if (options->splat_mode == SplatMode::COLOR) {
+        if (depth_heatmap) {
+            colors = depths.unsqueeze(-1);
+        } else if (options->splat_mode == SplatMode::COLOR) {
             if (scene->colors_precomp != nullptr) {
                 auto colors_pre = torch::from_blob((void*)scene->colors_precomp, {N, 3}, tensor_opts);
                 colors = colors_pre.index({gaussian_ids});
@@ -269,12 +266,20 @@ int gsplat_rasterize_forward(
         isect_offsets = isect_offsets.view({1, tile_height, tile_width});
 
         // 4. Rasterize
+        torch::Tensor bg_color;
+        if (!depth_heatmap) {
+            bg_color = torch::zeros({3}, tensor_opts);
+            if (options->white_bg) {
+                bg_color.fill_(1.0f);
+            }
+        }
+
         auto rasterize_res = gsplat::rasterize_to_pixels_3dgs_fwd(
             means2d,
             conics,
             colors,
             p_opacities,
-            bg_color,
+            depth_heatmap ? torch::optional<torch::Tensor>() : torch::optional<torch::Tensor>(bg_color),
             torch::nullopt, // masks
             image_width,
             image_height,
@@ -285,7 +290,28 @@ int gsplat_rasterize_forward(
 
         // 5. Output
         auto render_colors = std::get<0>(rasterize_res);
+        auto render_alphas = std::get<1>(rasterize_res);
         if (render_colors.dim() > 3) render_colors = render_colors.squeeze(0); // [H, W, 3]
+        if (render_alphas.dim() > 3) render_alphas = render_alphas.squeeze(0); // [H, W, 1]
+
+        if (depth_heatmap) {
+            auto accumulated_depth = render_colors.squeeze(-1);
+            auto alpha = render_alphas.squeeze(-1);
+            auto expected_depth = accumulated_depth / torch::clamp_min(alpha, 1e-6f);
+            expected_depth = torch::where(alpha > 1e-6f, expected_depth, torch::zeros_like(expected_depth));
+            render_colors = apply_heatmap(expected_depth, options->splat_mode_modifier);
+            if (options->white_bg) {
+                render_colors = torch::where(
+                    alpha.unsqueeze(-1) > 1e-6f,
+                    render_colors,
+                    torch::ones_like(render_colors));
+            } else {
+                render_colors = torch::where(
+                    alpha.unsqueeze(-1) > 1e-6f,
+                    render_colors,
+                    torch::zeros_like(render_colors));
+            }
+        }
         render_colors = render_colors.permute({2, 0, 1}).contiguous(); // [3, H, W]
 
         if (outputs->color) {
