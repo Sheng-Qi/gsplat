@@ -299,7 +299,17 @@ int gsplat_rasterize_forward(
             auto alpha = render_alphas.squeeze(-1);
             auto expected_depth = accumulated_depth / torch::clamp_min(alpha, 1e-6f);
             expected_depth = torch::where(alpha > 1e-6f, expected_depth, torch::zeros_like(expected_depth));
-            render_colors = apply_heatmap(expected_depth, options->splat_mode_modifier);
+            if (depths.numel() > 0) {
+                auto depth_min = torch::amin(depths);
+                auto depth_max = torch::amax(depths);
+                auto depth_range = torch::clamp_min(depth_max - depth_min, 1e-6f);
+                auto depth_norm = (expected_depth - depth_min) /
+                                  (depth_range * std::max(options->splat_mode_modifier, 1e-6f));
+                depth_norm = torch::clamp(depth_norm, 0.0f, 1.0f);
+                render_colors = apply_heatmap(depth_norm, 1.0f);
+            } else {
+                render_colors = torch::zeros({image_height, image_width, 3}, tensor_opts);
+            }
             if (options->white_bg) {
                 render_colors = torch::where(
                     alpha.unsqueeze(-1) > 1e-6f,
