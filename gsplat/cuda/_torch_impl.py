@@ -661,11 +661,15 @@ def _rasterize_to_pixels(
         render_colors = render_colors + renders_step * transmittances[..., None]
         render_alphas = render_alphas + accs_step * transmittances[..., None]
 
-    render_alphas = render_alphas
+    from .._background import prepare_backgrounds
+
+    backgrounds = prepare_backgrounds(
+        backgrounds, image_dims, image_height, image_width, channels, colors
+    )
     if backgrounds is not None:
-        render_colors = render_colors + backgrounds[..., None, None, :] * (
-            1.0 - render_alphas
-        )
+        if backgrounds.ndim == len(image_dims) + 1:
+            backgrounds = backgrounds[..., None, None, :]
+        render_colors = render_colors + backgrounds * (1.0 - render_alphas)
 
     return render_colors, render_alphas
 

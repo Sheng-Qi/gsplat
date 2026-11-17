@@ -33,6 +33,33 @@
 
 namespace gsplat {
 
+static void check_backgrounds(
+    const at::optional<at::Tensor> &backgrounds,
+    const at::Tensor &tile_offsets,
+    const at::Tensor &colors,
+    int64_t image_height,
+    int64_t image_width,
+    bool allow_spatial
+) {
+    if (!backgrounds.has_value()) {
+        return;
+    }
+    const auto &background = backgrounds.value();
+    CHECK_INPUT(background);
+    TORCH_CHECK(background.device() == colors.device(), "backgrounds must match colors device");
+    TORCH_CHECK(background.scalar_type() == colors.scalar_type(), "backgrounds must match colors dtype");
+    at::DimVector color_dims(tile_offsets.sizes().slice(0, tile_offsets.dim() - 2));
+    at::DimVector spatial_dims(color_dims);
+    color_dims.push_back(colors.size(-1));
+    spatial_dims.append({image_height, image_width, colors.size(-1)});
+    TORCH_CHECK(
+        background.sizes() == at::IntArrayRef(color_dims) ||
+        (allow_spatial && background.sizes() == at::IntArrayRef(spatial_dims)),
+        "backgrounds must match image dimensions and channels; spatial backgrounds ",
+        allow_spatial ? "must also match height and width" : "are unsupported by this path"
+    );
+}
+
 #if GSPLAT_BUILD_3DGS
 
 ////////////////////////////////////////////////////
@@ -62,9 +89,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> rasterize_to_pixels_3dgs_fwd(
     CHECK_INPUT(opacities);
     CHECK_INPUT(tile_offsets);
     CHECK_INPUT(flatten_ids);
-    if (backgrounds.has_value()) {
-        CHECK_INPUT(backgrounds.value());
-    }
+    check_backgrounds(backgrounds, tile_offsets, colors, image_height, image_width, true);
     if (masks.has_value()) {
         CHECK_INPUT(masks.value());
     }
@@ -154,9 +179,7 @@ rasterize_to_pixels_3dgs_bwd(
     CHECK_INPUT(last_ids);
     CHECK_INPUT(v_render_colors);
     CHECK_INPUT(v_render_alphas);
-    if (backgrounds.has_value()) {
-        CHECK_INPUT(backgrounds.value());
-    }
+    check_backgrounds(backgrounds, tile_offsets, colors, image_height, image_width, true);
     if (masks.has_value()) {
         CHECK_INPUT(masks.value());
     }
@@ -340,9 +363,7 @@ rasterize_to_pixels_2dgs_fwd(
     CHECK_INPUT(normals);
     CHECK_INPUT(tile_offsets);
     CHECK_INPUT(flatten_ids);
-    if (backgrounds.has_value()) {
-        CHECK_INPUT(backgrounds.value());
-    }
+    check_backgrounds(backgrounds, tile_offsets, colors, image_height, image_width, false);
     if (masks.has_value()) {
         CHECK_INPUT(masks.value());
     }
@@ -482,9 +503,7 @@ rasterize_to_pixels_2dgs_bwd(
     CHECK_INPUT(v_render_normals);
     CHECK_INPUT(v_render_distort);
     CHECK_INPUT(v_render_median);
-    if (backgrounds.has_value()) {
-        CHECK_INPUT(backgrounds.value());
-    }
+    check_backgrounds(backgrounds, tile_offsets, colors, image_height, image_width, false);
     if (masks.has_value()) {
         CHECK_INPUT(masks.value());
     }
@@ -694,9 +713,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> rasterize_to_pixels_from_world_3d
     CHECK_INPUT(opacities);
     CHECK_INPUT(tile_offsets);
     CHECK_INPUT(flatten_ids);
-    if (backgrounds.has_value()) {
-        CHECK_INPUT(backgrounds.value());
-    }
+    check_backgrounds(backgrounds, tile_offsets, colors, image_height, image_width, false);
     if (masks.has_value()) {
         CHECK_INPUT(masks.value());
     }
@@ -902,9 +919,7 @@ rasterize_to_pixels_from_world_3dgs_bwd_impl(
     CHECK_INPUT(last_ids);
     CHECK_INPUT(v_render_colors);
     CHECK_INPUT(v_render_alphas);
-    if (backgrounds.has_value()) {
-        CHECK_INPUT(backgrounds.value());
-    }
+    check_backgrounds(backgrounds, tile_offsets, colors, image_height, image_width, false);
     if (masks.has_value()) {
         CHECK_INPUT(masks.value());
     }

@@ -447,7 +447,9 @@ def rasterization(
             might not be as fast. Default is True.
         tile_size: The size of the tiles for rasterization. Default is 16.
             (Note: other values are not tested)
-        backgrounds: The background colors. [..., C, D]. Default is None.
+        backgrounds: Background colors [..., C, D] or pixel colors
+            [..., C, H, W, D]. Flattened batch/camera dimensions are also accepted.
+            Spatial backgrounds require the standard 3DGS path. Default is None.
         render_mode: The rendering mode. Supported modes are "RGB", "d", "Ed", "D", "ED",
             "RGB-d", "RGB-Ed", "RGB+D", and "RGB+ED". "RGB" renders the colored image.
             Gaussian depth modes (D, ED, RGB+D, RGB+ED) use projection depth. Hit distance
@@ -566,6 +568,21 @@ def rasterization(
     assert opacities.shape == batch_dims + (N,), opacities.shape
     assert viewmats.shape == batch_dims + (C, 4, 4), viewmats.shape
     assert Ks.shape == batch_dims + (C, 3, 3), Ks.shape
+    from ._background import prepare_backgrounds
+
+    backgrounds = prepare_backgrounds(
+        backgrounds,
+        batch_dims + (C,),
+        height,
+        width,
+        3 if sh_degree is not None else colors.shape[-1],
+        colors,
+    )
+    if backgrounds is not None and backgrounds.ndim == len(batch_dims) + 4:
+        if with_eval3d or distributed:
+            raise NotImplementedError(
+                "Spatial backgrounds are not supported with eval3d or distributed rendering"
+            )
     if rays is not None:
         assert_shape("rays", rays, batch_dims + (C, H, W, 6))
     assert global_z_order or with_ut, "global_z_order can be false only if with_ut=True"
@@ -692,6 +709,50 @@ def rasterization(
 
         # Silently change C from local #Cameras to global #Cameras.
         C = len(viewmats)
+
+    if N == 0 and backgrounds is not None and backgrounds.ndim == len(batch_dims) + 4:
+        if with_ut or extra_signals is not None or render_mode_has_hit_distance(render_mode):
+            raise NotImplementedError(
+                "Empty spatial backgrounds require standard 3DGS without extra signals"
+            )
+        empty_parameters = (means, colors, opacities) + (
+            (quats, scales) if covars is None else (covars,)
+        )
+        dependency = sum(value.sum() * 0 for value in empty_parameters)
+        output_background = (
+            backgrounds if render_mode_has_color(render_mode) else backgrounds[..., :0]
+        )
+        auxiliary_channels = int(render_mode_has_depth_channel(render_mode)) + 2 * int(
+            render_mode_has_flow(render_mode)
+        )
+        if auxiliary_channels:
+            output_background = torch.cat(
+                (
+                    output_background,
+                    backgrounds.new_zeros(backgrounds.shape[:-1] + (auxiliary_channels,)),
+                ),
+                dim=-1,
+            )
+        empty_shape = (0,) if packed else batch_dims + (C, 0)
+        empty_ids = torch.empty((0,), device=device, dtype=torch.int64)
+        meta.update(
+            {
+                "batch_ids": empty_ids if packed else None,
+                "camera_ids": empty_ids if packed else None,
+                "gaussian_ids": empty_ids if packed else None,
+                "radii": torch.empty(empty_shape + (2,), device=device, dtype=torch.int32),
+                "means2d": means.new_empty(empty_shape + (2,)) + dependency,
+                "depths": means.new_empty(empty_shape),
+                "flows2d": (
+                    means.new_empty(empty_shape + (2,))
+                    if render_mode_has_flow(render_mode) else None
+                ),
+                "conics": means.new_empty(empty_shape + (3,)),
+                "opacities": opacities.new_empty(empty_shape),
+            }
+        )
+        render_alphas = backgrounds.new_zeros(backgrounds.shape[:-1] + (1,))
+        return output_background + dependency, render_alphas + dependency, meta
 
     if with_ut:
         assert not render_mode_has_flow(render_mode), "Flow currently is not supported with with_ut."
@@ -995,13 +1056,13 @@ def rasterization(
             
         bg_tensors = [backgrounds] if backgrounds is not None else None
         if backgrounds is not None:
-            bg_tensors.append(torch.zeros(batch_dims + (C, 1), device=backgrounds.device))
+            bg_tensors.append(backgrounds.new_zeros(backgrounds.shape[:-1] + (1,)))
 
         if render_mode_has_flow(render_mode):
             assert (flows2d is not None), "Expected flows2d to be computed for flow mode."
             color_tensors.append(flows2d)
             if backgrounds is not None:
-                bg_tensors.append(torch.zeros(batch_dims + (C, 2), device=backgrounds.device))
+                bg_tensors.append(backgrounds.new_zeros(backgrounds.shape[:-1] + (2,)))
                 
         colors = torch.cat(color_tensors, dim=-1)
         if backgrounds is not None:
@@ -1015,7 +1076,7 @@ def rasterization(
             # Gaussian depth modes: use projection depth
             colors = depths[..., None]
         if backgrounds is not None:
-            backgrounds = torch.zeros(batch_dims + (C, 1), device=backgrounds.device)
+            backgrounds = backgrounds.new_zeros(backgrounds.shape[:-1] + (1,))
     elif render_mode_has_flow(render_mode) and render_mode_has_color(render_mode):
         assert (flows2d is not None), "Expected flows2d to be computed for flow mode."
         colors = torch.cat((colors, flows2d), dim=-1)
@@ -1023,7 +1084,7 @@ def rasterization(
             backgrounds = torch.cat(
                 [
                     backgrounds,
-                    torch.zeros(batch_dims + (C, 2), device=backgrounds.device),
+                    backgrounds.new_zeros(backgrounds.shape[:-1] + (2,)),
                 ],
                 dim=-1,
             )
@@ -1031,7 +1092,7 @@ def rasterization(
         assert (flows2d is not None), "Expected flows2d to be computed for F mode."
         colors = flows2d
         if backgrounds is not None:
-            backgrounds = torch.zeros(batch_dims + (C, 2), device=backgrounds.device)
+            backgrounds = backgrounds.new_zeros(backgrounds.shape[:-1] + (2,))
     else:
         assert render_mode_has_only_color(render_mode)
 
@@ -1390,6 +1451,19 @@ def _rasterization(
         ), colors.shape
         assert (sh_degree + 1) ** 2 <= colors.shape[-2], colors.shape
 
+    from ._background import prepare_backgrounds
+
+    backgrounds = prepare_backgrounds(
+        backgrounds,
+        batch_dims + (C,),
+        height,
+        width,
+        3 if sh_degree is not None else colors.shape[-1],
+        colors,
+    )
+    if with_eval3d and backgrounds is not None and backgrounds.ndim == len(batch_dims) + 4:
+        raise NotImplementedError("Spatial backgrounds are not supported by eval3d")
+
     if with_ut:
         radii, means2d, depths, conics, compensations = _fully_fused_projection_with_ut(
             means=means,
@@ -1505,14 +1579,14 @@ def _rasterization(
             backgrounds = torch.cat(
                 [
                     backgrounds,
-                    torch.zeros(batch_dims + (C, 1), device=backgrounds.device),
+                    backgrounds.new_zeros(backgrounds.shape[:-1] + (1,)),
                 ],
                 dim=-1,
             )
     elif render_mode_has_only_depth_channel(render_mode):
         colors = depths[..., None]
         if backgrounds is not None:
-            backgrounds = torch.zeros(batch_dims + (C, 1), device=backgrounds.device)
+            backgrounds = backgrounds.new_zeros(backgrounds.shape[:-1] + (1,))
     else:  # RGB
         pass
 
@@ -1783,6 +1857,8 @@ def rasterization_inria_wrapper(
         https://github.com/graphdeco-inria/diff-gaussian-rasterization
 
     """
+    if backgrounds is not None and backgrounds.ndim == means.ndim + 2:
+        raise NotImplementedError("Spatial backgrounds are not supported by the Inria wrapper")
     from diff_gaussian_rasterization import (
         GaussianRasterizationSettings,
         GaussianRasterizer,
@@ -2043,6 +2119,8 @@ def rasterization_2dgs(
 
     """
 
+    if backgrounds is not None and backgrounds.ndim == means.ndim + 2:
+        raise NotImplementedError("Spatial backgrounds are not supported by 2DGS")
     batch_dims = means.shape[:-2]
     num_batch_dims = len(batch_dims)
     B = math.prod(batch_dims)
@@ -2302,6 +2380,8 @@ def rasterization_2dgs_inria_wrapper(
     Credit to Jeffrey Hu https://github.com/jefequien
 
     """
+    if backgrounds is not None and backgrounds.ndim >= 4:
+        raise NotImplementedError("Spatial backgrounds are not supported by the 2DGS Inria wrapper")
     from diff_surfel_rasterization import (
         GaussianRasterizationSettings,
         GaussianRasterizer,

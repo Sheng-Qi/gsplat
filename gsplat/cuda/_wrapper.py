@@ -828,7 +828,8 @@ def rasterize_to_pixels(
         tile_size: Tile size.
         isect_offsets: Intersection offsets outputs from `isect_offset_encode()`. [..., tile_height, tile_width]
         flatten_ids: The global flatten indices in [I * N] or [nnz] from  `isect_tiles()`. [n_isects]
-        backgrounds: Background colors. [..., channels]. Default: None.
+        backgrounds: Image colors [..., channels] or spatial colors
+            [..., image_height, image_width, channels]. Default: None.
         masks: Optional tile mask to skip rendering GS to masked tiles. [..., tile_height, tile_width]. Default: None.
         packed: If True, the input tensors are expected to be packed with shape [nnz, ...]. Default: False.
         absgrad: If True, the backward pass will compute a `.absgrad` attribute for `means2d`. Default: False.
@@ -840,7 +841,7 @@ def rasterize_to_pixels(
         - **Rendered alphas**. [..., image_height, image_width, 1]
     """
 
-    image_dims = means2d.shape[:-2]
+    image_dims = isect_offsets.shape[:-2]
     channels = colors.shape[-1]
     device = means2d.device
     if packed:
@@ -855,11 +856,11 @@ def rasterize_to_pixels(
         assert conics.shape == image_dims + (N, 3), conics.shape
         assert colors.shape == image_dims + (N, channels), colors.shape
         assert opacities.shape == image_dims + (N,), opacities.shape
-    if backgrounds is not None:
-        # TODO: if packed, original assertion would raise error. Fix later if needed.
-        # assert backgrounds.shape == image_dims + (channels,), backgrounds.shape
-        assert backgrounds.dim() == 2 and backgrounds.shape[1] == channels, backgrounds.shape
-        backgrounds = backgrounds.contiguous()
+    from .._background import prepare_backgrounds
+
+    backgrounds = prepare_backgrounds(
+        backgrounds, image_dims, image_height, image_width, channels, colors
+    )
     if masks is not None:
         assert masks.shape == isect_offsets.shape, masks.shape
         masks = masks.contiguous()
@@ -901,9 +902,7 @@ def rasterize_to_pixels(
             backgrounds = torch.cat(
                 [
                     backgrounds,
-                    torch.zeros(
-                        *backgrounds.shape[:-1], padded_channels, device=device
-                    ),
+                    backgrounds.new_zeros(backgrounds.shape[:-1] + (padded_channels,)),
                 ],
                 dim=-1,
             )
@@ -1103,6 +1102,8 @@ def rasterize_to_pixels_eval3d_extra(
     assert opacities.shape == colors.shape[:-1], opacities.shape
 
     if backgrounds is not None:
+        if backgrounds.ndim == num_batch_dims + 4:
+            raise NotImplementedError("Spatial backgrounds are not supported by eval3d")
         assert backgrounds.shape == batch_dims + (C, channels), backgrounds.shape
         backgrounds = backgrounds.contiguous()
 
@@ -1791,9 +1792,9 @@ class _RasterizeToPixels(torch.autograd.Function):
             means2d.absgrad = v_means2d_abs
 
         if ctx.needs_input_grad[4]:
-            v_backgrounds = (v_render_colors * (1.0 - render_alphas).float()).sum(
-                dim=(-3, -2)
-            )
+            v_backgrounds = v_render_colors * (1.0 - render_alphas).float()
+            if backgrounds.ndim == render_alphas.ndim - 2:
+                v_backgrounds = v_backgrounds.sum(dim=(-3, -2))
         else:
             v_backgrounds = None
 
@@ -2808,6 +2809,8 @@ def rasterize_to_pixels_2dgs(
         assert colors.shape[:-2] == image_dims, colors.shape
         assert opacities.shape == image_dims + (N,), opacities.shape
     if backgrounds is not None:
+        if backgrounds.ndim == len(image_dims) + 3:
+            raise NotImplementedError("Spatial backgrounds are not supported by 2DGS")
         assert backgrounds.shape == image_dims + (channels,), backgrounds.shape
         backgrounds = backgrounds.contiguous()
 

@@ -43,6 +43,7 @@ __global__ void rasterize_to_pixels_3dgs_fwd_kernel(
     const uint32_t N,
     const uint32_t n_isects,
     const bool packed,
+    const bool spatial_background,
     const vec2 *__restrict__ means2d,         // [I, N, 2] or [nnz, 2]
     const vec3 *__restrict__ conics,          // [I, N, 3] or [nnz, 3]
     const scalar_t *__restrict__ colors,      // [I, N, CDIM] or [nnz, CDIM]
@@ -76,7 +77,13 @@ __global__ void rasterize_to_pixels_3dgs_fwd_kernel(
     render_alphas += image_id * image_height * image_width;
     last_ids += image_id * image_height * image_width;
     if (backgrounds != nullptr) {
-        backgrounds += image_id * CDIM;
+        if (spatial_background) {
+            backgrounds +=
+                (static_cast<int64_t>(image_id) * image_height * image_width +
+                 min(i * image_width + j, image_height * image_width - 1)) * CDIM;
+        } else {
+            backgrounds += image_id * CDIM;
+        }
     }
     if (masks != nullptr) {
         masks += image_id * tile_height * tile_width;
@@ -268,6 +275,7 @@ void launch_rasterize_to_pixels_3dgs_fwd_kernel(
             N,
             n_isects,
             packed,
+            backgrounds.has_value() && backgrounds.value().dim() == tile_offsets.dim() + 1,
             reinterpret_cast<vec2 *>(means2d.data_ptr<float>()),
             reinterpret_cast<vec3 *>(conics.data_ptr<float>()),
             colors.data_ptr<float>(),
