@@ -86,6 +86,8 @@ int gsplat_rasterize_forward(
         K = K.unsqueeze(0); // [1, 3, 3]
 
         // 1. Projection
+        const float eps2d = (options->eps2d > 0.0f) ? options->eps2d : 0.3f;
+        const bool calc_comp = options->antialiased;
         auto proj_res = gsplat::projection_ewa_3dgs_packed_fwd(
             means,
             torch::nullopt, // motions
@@ -97,11 +99,11 @@ int gsplat_rasterize_forward(
             K,
             image_width,
             image_height,
-            0.3, // eps2d
+            eps2d, // eps2d
             camera->near_plane,
             camera->far_plane,
             0.0, // radius_clip
-            false, // calc_compensations
+            calc_comp, // calc_compensations
             false, // calc_flows2d
             0 // camera_model (0 = pinhole)
         );
@@ -114,6 +116,9 @@ int gsplat_rasterize_forward(
         auto camera_ids = std::get<2>(proj_res);
         auto gaussian_ids = std::get<3>(proj_res);
         auto p_opacities = opacities.index({gaussian_ids});
+        if (calc_comp && compensations.defined() && compensations.numel() == p_opacities.numel()) {
+            p_opacities = p_opacities * compensations;
+        }
 
         // Helpers for SplatMode
         auto apply_heatmap = [&](torch::Tensor value, float mod) -> torch::Tensor {

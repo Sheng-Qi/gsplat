@@ -65,6 +65,8 @@ struct GsplatRenderOptions {
     float scale_modifier;
     bool white_bg;
     bool packed;
+    bool antialiased = false;
+    float eps2d = 0.3f;
 };
 
 // Main forward rasterization function
